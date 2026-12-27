@@ -1,0 +1,33 @@
+# Godot 4 缓存与导入产物（打开项目时会自动重新生成）
+.godot/
+.import/
+*.translation
+
+# 导出产物
+build/
+dist/
+export/
+*.apk
+*.aab
+*.idsig
+*.exe
+*.pck
+*.zip
+
+# 签名密钥与导出凭据 —— 永远不要提交
+*.keystore
+*.jks
+export_credentials.cfg
+.godot/export_credentials.cfg
+
+# Android 自定义构建（Gradle 模板）
+android/build/
+
+# 系统 / 编辑器杂项
+.DS_Store
+Thumbs.db
+*.tmp
+*.tmp.wav
+__pycache__/
+.vscode/
+.idea/

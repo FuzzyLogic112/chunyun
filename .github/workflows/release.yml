@@ -1,0 +1,260 @@
+name: Build & Release (Godot 4.3)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GODOT_VERSION: '4.3.0'
+
+jobs:
+  test:
+    name: Godot Import & Headless Self-Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Godot 4.3 (Standard GDScript)
+        uses: chickensoft-games/setup-godot@v2
+        with:
+          version: ${{ env.GODOT_VERSION }}
+          use-dotnet: false
+          include-templates: false
+          cache: true
+
+      - name: Verify Godot version & import project
+        run: |
+          godot --version
+          godot --headless --path . --import
+
+      - name: Run 1-year self-test
+        run: godot --headless --path . -- --selftest
+
+      - name: Run tutorial test
+        run: godot --headless --path . -- --tutorial-test
+
+      - name: Run 9-year 3-era integration test
+        run: |
+          set -o pipefail
+          godot --headless --path . -- --era-test --years=9 --seed=3 --profile=optimal | tee era_test.log
+          grep -q "ERATEST PASS" era_test.log
+
+  windows:
+    name: Build Windows x64 (.exe)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Godot 4.3 + Export Templates
+        uses: chickensoft-games/setup-godot@v2
+        with:
+          version: ${{ env.GODOT_VERSION }}
+          use-dotnet: false
+          include-templates: true
+          cache: true
+
+      - name: Import resources
+        run: godot --headless --path . --import
+
+      - name: Export Windows Desktop single-file executable
+        run: |
+          mkdir -p dist
+          godot --headless --path . --export-release "Windows Desktop" "$PWD/dist/chunyun-windows.exe"
+
+      - name: Verify Windows executable
+        run: |
+          ls -lh dist/chunyun-windows.exe
+          file dist/chunyun-windows.exe
+          file dist/chunyun-windows.exe | grep -q "PE32+"
+          SIZE=$(stat -c%s dist/chunyun-windows.exe)
+          echo "EXE size: $SIZE bytes"
+          test "$SIZE" -gt 40000000
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunyun-windows
+          path: dist/chunyun-windows.exe
+          retention-days: 30
+
+  android:
+    name: Build Android arm64 (.apk)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android Build-Tools 34 & Platform 34
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "build-tools;34.0.0" "platforms;android-34"
+
+      - name: Set up Godot 4.3 + Export Templates
+        uses: chickensoft-games/setup-godot@v2
+        with:
+          version: ${{ env.GODOT_VERSION }}
+          use-dotnet: false
+          include-templates: true
+          cache: true
+
+      - name: Configure Godot Android SDK & Debug Keystore
+        run: |
+          mkdir -p "$HOME/.android" "$HOME/.config/godot"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storetype JKS \
+              -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          for cfg in "$HOME/.config/godot/editor_settings-4.tres" "$HOME/.config/godot/editor_settings-4.3.tres"; do
+            cat > "$cfg" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$HOME/.android/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          done
+
+      - name: Import resources
+        run: godot --headless --path . --import
+
+      - name: Prepare Release Keystore & Export signed Android APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_USER: ${{ secrets.ANDROID_KEYSTORE_USER }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: |
+          KEYSTORE_PATH="$HOME/.android/chunyun-release.keystore"
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_USER" ] && [ -n "$KEYSTORE_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
+            USER_VAL="$KEYSTORE_USER"
+            PASS_VAL="$KEYSTORE_PASS"
+            echo "Using repository release signing keystore."
+          else
+            echo "::warning::ANDROID_KEYSTORE_* secrets not configured; generating temporary CI keystore."
+            USER_VAL="chunyun"
+            PASS_VAL="chunyun-ci-temp-pass"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype JKS \
+              -alias "$USER_VAL" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$PASS_VAL" -keypass "$PASS_VAL" \
+              -dname "CN=Chunyun CI,O=Chunyun,C=CN"
+          fi
+          mkdir -p dist
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$KEYSTORE_PATH"
+          export GODOT_ANDROID_KEYSTORE_RELEASE_USER="$USER_VAL"
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD="$PASS_VAL"
+          godot --headless --path . --export-release "Android" "$PWD/dist/chunyun-android.apk"
+          rm -f "$KEYSTORE_PATH"
+
+      - name: Verify APK signature & ABI
+        run: |
+          ls -lh dist/chunyun-android.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose dist/chunyun-android.apk
+          BADGING=$("$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging dist/chunyun-android.apk)
+          echo "$BADGING" | grep -E "^(package:|application-label|native-code:)"
+          echo "$BADGING" | grep -q "name='com.chunyun.game'"
+          echo "$BADGING" | grep -q "arm64-v8a"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunyun-android
+          path: dist/chunyun-android.apk
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: [test, windows, android]
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && needs.test.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          ls -lh
+          sha256sum chunyun-windows.exe chunyun-android.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=v0.4.0-manual-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: "《春运》Chunyun ${{ steps.tag.outputs.name }}"
+          body: |
+            ## 安装包下载（免装 Godot，开箱即玩）
+
+            | 平台 | 文件 | 说明 |
+            | --- | --- | --- |
+            | **Windows (64位)** | `chunyun-windows.exe` | 单文件绿色版（已内嵌资源包），双击直接运行 |
+            | **Android (arm64)** | `chunyun-android.apk` | 已签名 Release 安装包（Android 5.0+，支持竖屏/横屏与震动） |
+            | **完整性校验** | `SHA256SUMS.txt` | 安装包 SHA-256 校验值 |
+
+            ### 安卓安装提示
+            下载 `chunyun-android.apk` 到手机点击安装，首次安装按系统提示允许“安装未知来源应用”即可。
+
+            ### 版本亮点（v0.4）
+            - **三个时代 · 9 年春运**：时代一「绿皮车」（90s）→ 时代二「扩建」（00s）→ 时代三「电话与网络」（10s），含时代翻新过场动画与新机制介绍页。
+            - **核心玩法升级**：二层候车楼、手动加开临客、绿色通道 / 母婴候车室、黄牛团伙、电话与网上订票、自助取票机、抢票高峰、退改签、北上/南下多车次换乘。
+            - **乡情天赋树扩展至 6 层 12 节点**，9 年 4 种玩家画像全面重新平衡；已通过 CI 全量无界面自测、新手教程测试与 9 年三时代自动化验收（`ERATEST PASS`）。
+
+            完整更新记录见 [CHANGELOG.md](CHANGELOG.md)，第三方素材来源与许可见 [CREDITS.md](CREDITS.md)。
+          draft: false
+          prerelease: false
+          files: |
+            release-assets/chunyun-windows.exe
+            release-assets/chunyun-android.apk
+            release-assets/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
