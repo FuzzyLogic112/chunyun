@@ -191,6 +191,9 @@ jobs:
           else
             if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
               echo "Signing the isolated preview APK with a temporary key."
+            elif [[ "$GITHUB_REF" == refs/tags/v* || "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+              echo "::error::Configure the Android release signing key before publishing."
+              exit 1
             else
               echo "::warning::ANDROID_KEYSTORE_* secrets not configured; generating temporary CI keystore."
             fi
@@ -214,11 +217,17 @@ jobs:
       - name: Verify APK signature & ABI
         run: |
           ls -lh dist/chunyun-android.apk
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose dist/chunyun-android.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs dist/chunyun-android.apk
           BADGING=$("$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging dist/chunyun-android.apk)
           echo "$BADGING" | grep -E "^(package:|application-label|native-code:)"
           echo "$BADGING" | grep -Fq "package: name='$PACKAGE_ID'"
           echo "$BADGING" | grep -q "arm64-v8a"
+          VERSION=$(sed -n 's|^config/version="\(.*\)"$|\1|p' project.godot)
+          test -n "$VERSION"
+          echo "$BADGING" | grep -Fq "versionName='$VERSION'"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            test "$GITHUB_REF_NAME" = "v$VERSION"
+          fi
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
@@ -250,7 +259,7 @@ jobs:
           cd release-assets
           ls -lh
           sha256sum chunyun-windows.exe chunyun-android.apk > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
 
       - name: Resolve release tag
         id: tag
@@ -258,7 +267,8 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            echo "name=v0.4.0-manual-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            VERSION=$(sed -n 's|^config/version="\(.*\)"$|\1|p' project.godot)
+            echo "name=v${VERSION}-manual-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create or update GitHub Release
@@ -275,17 +285,19 @@ jobs:
             | **Android (arm64)** | `chunyun-android.apk` | 已签名 Release 安装包（Android 5.0+，支持竖屏/横屏与震动） |
             | **完整性校验** | `SHA256SUMS.txt` | 安装包 SHA-256 校验值 |
 
-            ### 安卓安装提示
-            下载 `chunyun-android.apk` 到手机点击安装，首次安装按系统提示允许“安装未知来源应用”即可。
+            ### 本次更新
+            - 年终结算会立即存档。重开可继续看当年故事，奖励只发一次。主存档损坏时自动尝试恢复上次备份。
+            - 修复读档后退票旅客重新入场、抢票高峰重复触发、临客次数重置和连点重复扣次。
+            - 打开设置、乡情天赋或切出窗口时暂停。按 Esc 或安卓返回键可继续，顶栏可直接切换倍速。
+            - 改善横屏站牌、广播和结算按钮的显示，减少高峰时的人群绘制开销。
 
-            ### 版本亮点（v0.4）
-            - **三个时代 · 9 年春运**：时代一「绿皮车」（90s）→ 时代二「扩建」（00s）→ 时代三「电话与网络」（10s），含时代翻新过场动画与新机制介绍页。
-            - **核心玩法升级**：二层候车楼、手动加开临客、绿色通道 / 母婴候车室、黄牛团伙、电话与网上订票、自助取票机、抢票高峰、退改签、北上/南下多车次换乘。
-            - **乡情天赋树扩展至 6 层 12 节点**，9 年 4 种玩家画像全面重新平衡；已通过 CI 全量无界面自测、新手教程测试与 9 年三时代自动化验收（`ERATEST PASS`）。
+            ### 升级提示
+            正式版沿用原存档位置。安卓用户请直接安装新 APK，保留已安装的旧正式版及其数据。PR 试玩版进度与正式版分开。
 
-            完整更新记录见 [CHANGELOG.md](CHANGELOG.md)，第三方素材来源与许可见 [CREDITS.md](CREDITS.md)。
+            [完整更新记录](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/CHANGELOG.md) · [素材来源与许可](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/CREDITS.md)
           draft: false
           prerelease: false
+          fail_on_unmatched_files: true
           files: |
             release-assets/chunyun-windows.exe
             release-assets/chunyun-android.apk
