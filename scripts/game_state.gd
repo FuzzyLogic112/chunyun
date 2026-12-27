@@ -5,6 +5,9 @@ signal changed
 
 const SAVE_PATH := "user://chunyun_save.json"
 const SAVE_VERSION := 3
+var save_path := SAVE_PATH
+var recovered_save := false
+signal save_failed
 
 ## 乡情天赋树（永久，跨年保留）。col/row 是天赋面板里的位置；req 里任意一个点亮即可解锁。
 ## cost = base × (当前等级 + 1)
@@ -105,7 +108,19 @@ func _ready() -> void:
 		levels[u["id"]] = 0
 	for t in TALENTS:
 		talents[t["id"]] = 0
+	# 自测、跑分和截图都会重置进度。任何时候都不能读写玩家存档。
+	for arg in OS.get_cmdline_user_args():
+		if arg in ["--selftest", "--stress", "--tutorial-test", "--era-test", "--regression-test"] or arg.begins_with("--shot=") or arg.begins_with("--balance="):
+			save_path = "user://chunyun_test_%d.json" % OS.get_process_id()
+			return
 	load_game()
+
+
+func _exit_tree() -> void:
+	if save_path != SAVE_PATH:
+		for suffix in ["", ".bak", ".tmp"]:
+			if FileAccess.file_exists(save_path + suffix):
+				DirAccess.remove_absolute(save_path + suffix)
 
 
 func mark_tutorial_done() -> void:
@@ -460,8 +475,20 @@ func add_rep(v: float) -> void:
 
 
 # ---------- 年度 ----------
+## 年份只在领取拨款时才推进。最后一条是本年，说明已经入账，仍在结算页。
+func pending_settlement() -> Dictionary:
+	if not history.is_empty() and history.back() is Dictionary:
+		var last: Dictionary = history.back()
+		if int(last.get("year", 0)) == year and last.has_all(["sent", "demand", "stranded", "grant", "cards", "reputation"]):
+			return last
+	return {}
+
+
 ## 结算本年，返回摘要；不会推进年份（由“迎接下一年”按钮调用 start_next_year）
 func settle_year(stranded: int, story_cards: Array) -> Dictionary:
+	var pending := pending_settlement()
+	if not pending.is_empty():
+		return pending
 	var demand := year_demand()
 	var ratio := float(stranded) / maxf(1.0, float(demand - year_cancelled))
 	add_rep(-30.0 * ratio + (5.0 if ratio < 0.05 else 0.0))
@@ -539,33 +566,103 @@ func save_game() -> void:
 		"train_clock": train_clock, "year_stats": year_stats,
 		"year_cancelled": year_cancelled, "era_seen": era_seen,
 	}
-	var f := FileAccess.open(SAVE_PATH, FileAccess.WRITE)
+	var temp := save_path + ".tmp"
+	var f := FileAccess.open(temp, FileAccess.WRITE)
 	if f == null:
 		push_warning("存档失败：%s" % FileAccess.get_open_error())
+		save_failed.emit()
 		return
 	f.store_string(JSON.stringify(data, "\t"))
+	f.flush()
+	var err := f.get_error()
 	f.close()
+	# 只有完整写入后才替换主存档。若本次从备份恢复，不能用坏档覆盖备份。
+	if err == OK and not recovered_save and FileAccess.file_exists(save_path):
+		err = DirAccess.rename_absolute(save_path, save_path + ".bak")
+	if err == OK:
+		err = DirAccess.rename_absolute(temp, save_path)
+	if err != OK:
+		push_warning("存档写入失败：%s" % error_string(err))
+		save_failed.emit()
+		return
+	recovered_save = false
+
+
+func _read_save(path: String) -> Dictionary:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return {}
+	var json := JSON.new()
+	var err := json.parse(f.get_as_text())
+	f.close()
+	if err != OK:
+		return {}
+	var parsed = json.data
+	if not parsed is Dictionary or not parsed.has("year"):
+		return {}
+	for key in ["year", "money", "reputation", "year_sent", "year_cancelled", "year_spawned",
+			"year_time", "year_children_found", "total_sent_home", "train_clock", "xiangqing",
+			"era_seen", "debug_speed_index"]:
+		if parsed.has(key) and typeof(parsed[key]) not in [TYPE_FLOAT, TYPE_INT]:
+			return {}
+	if parsed.year < 1:
+		return {}
+	for key in ["levels", "settings", "talents", "year_stats"]:
+		if not parsed.get(key, {}) is Dictionary:
+			return {}
+	for key in ["history", "railings"]:
+		if not parsed.get(key, []) is Array:
+			return {}
+	for rail in parsed.get("railings", []):
+		if not rail is Array or rail.size() != 4:
+			return {}
+		for coord in rail:
+			if typeof(coord) not in [TYPE_FLOAT, TYPE_INT]:
+				return {}
+	for group in ["levels", "talents", "year_stats"]:
+		for value in parsed.get(group, {}).values():
+			if typeof(value) not in [TYPE_FLOAT, TYPE_INT]:
+				return {}
+	var st: Dictionary = parsed.get("settings", {})
+	for key in ["master", "music", "sfx", "shake"]:
+		if st.has(key) and typeof(st[key]) not in [TYPE_FLOAT, TYPE_INT]:
+			return {}
+	for key in ["upg_collapsed", "vibrate"]:
+		if st.has(key) and not st[key] is bool:
+			return {}
+	if not parsed.get("tutorial_done", false) is bool:
+		return {}
+	var records: Array = parsed.get("history", [])
+	if not records.is_empty():
+		var last = records.back()
+		if not last is Dictionary or not last.get("cards", []) is Array or not last.get("stats", {}) is Dictionary:
+			return {}
+		for key in ["year", "sent", "demand", "stranded", "grant", "reputation", "xiangqing", "cancelled", "era"]:
+			if last.has(key) and typeof(last[key]) not in [TYPE_FLOAT, TYPE_INT]:
+				return {}
+		for value in last.get("stats", {}).values():
+			if typeof(value) not in [TYPE_FLOAT, TYPE_INT]:
+				return {}
+	return parsed
 
 
 func load_game() -> void:
-	if not FileAccess.file_exists(SAVE_PATH):
+	var d := _read_save(save_path)
+	recovered_save = d.is_empty() and FileAccess.file_exists(save_path + ".bak")
+	if recovered_save:
+		d = _read_save(save_path + ".bak")
+	if d.is_empty():
+		if FileAccess.file_exists(save_path) or recovered_save:
+			push_warning("无法读取存档")
+		recovered_save = false
 		return
-	var f := FileAccess.open(SAVE_PATH, FileAccess.READ)
-	if f == null:
-		return
-	var parsed = JSON.parse_string(f.get_as_text())
-	f.close()
-	if typeof(parsed) != TYPE_DICTIONARY:
-		push_warning("存档损坏，已忽略")
-		return
-	var d: Dictionary = parsed
 	year = int(d.get("year", 1))
 	money = float(d.get("money", Balance.START_MONEY))
 	reputation = float(d.get("reputation", Balance.START_REP))
 	var lv: Dictionary = d.get("levels", {})
 	for k in lv.keys():
 		if levels.has(k):
-			levels[k] = int(lv[k])
+			levels[k] = clampi(int(lv[k]), 0, int(get_upgrade(k)["max"]))
 	railings = d.get("railings", [])
 	total_sent_home = int(d.get("total_sent_home", 0))
 	history = d.get("history", [])
@@ -581,7 +678,7 @@ func load_game() -> void:
 	var tdict: Dictionary = d.get("talents", {})
 	for k in tdict.keys():
 		if talents.has(k):
-			talents[k] = int(tdict[k])
+			talents[k] = clampi(int(tdict[k]), 0, int(get_talent(k)["max"]))
 	train_clock = float(d.get("train_clock", year_time))
 	year_stats = d.get("year_stats", {})
 	# v3（v0.4）新增；v1/v2 老存档没有这些字段：退票数 0，过场从时代一算起（年份已在时代二/三的会补放过场）

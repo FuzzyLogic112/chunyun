@@ -44,6 +44,9 @@ func _init() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	clip_contents = true
 	custom_minimum_size = Vector2(200, 36)
+	resized.connect(func():
+		_label_w = 48.0 if size.x < 380 else 92.0
+		_need_start = not text.is_empty())
 
 
 func push(msg: String) -> void:
@@ -66,8 +69,11 @@ func _start(msg: String, is_urgent: bool) -> void:
 	var tw := _text_w()
 	var area := size.x - _label_w - 16.0
 	scrolling = tw > area
-	x = area if scrolling else (area - tw) * 0.5
+	# 长通知先停在句首，尤其是横屏小窗，不用等整行从右侧移入。
+	x = 0.0 if scrolling else (area - tw) * 0.5
 	hold = 4.5 if not scrolling else 0.0
+	if scrolling and urgent:
+		hold = 0.8
 
 
 func _text_w() -> float:
@@ -84,7 +90,10 @@ func _process(delta: float) -> void:
 		_next()
 	flash = maxf(0.0, flash - delta)
 	if scrolling:
-		x -= SCROLL_SPEED * delta
+		if hold > 0.0:
+			hold -= delta
+		else:
+			x -= SCROLL_SPEED * delta
 		if x < -_text_w() - 20.0:
 			_next()
 	else:
@@ -122,8 +131,6 @@ func _draw() -> void:
 	tag.bg_color = T.RED
 	tag.corner_radius_top_left = 5
 	tag.corner_radius_bottom_left = 5
-	draw_style_box(tag, Rect2(3, 3, _label_w, h - 6))
-	draw_string(T.bold(), Vector2(3, h * 0.5 + 6), "车站广播", HORIZONTAL_ALIGNMENT_CENTER, _label_w, 15, T.GOLD)
 	# 文字区（裁剪靠手工：超出部分被右侧边框盖住）
 	var x0 := _label_w + 10.0
 	var col := T.LED_TEXT if urgent else Color(T.LED_TEXT, 0.82)
@@ -145,6 +152,6 @@ func _draw() -> void:
 		gy += 3.0
 	# 盖住左侧溢出
 	draw_style_box(tag, Rect2(3, 3, _label_w, h - 6))
-	draw_string(T.bold(), Vector2(3, h * 0.5 + 6), "车站广播", HORIZONTAL_ALIGNMENT_CENTER, _label_w, 15, T.GOLD)
+	draw_string(T.bold(), Vector2(3, h * 0.5 + 6), "广播" if _label_w < 60 else "车站广播", HORIZONTAL_ALIGNMENT_CENTER, _label_w, 15, T.GOLD)
 	draw_rect(Rect2(_label_w + 3, 3, 5, h - 6), T.LED_BG)
 	draw_rect(Rect2(w - 4, 0, 4, h), Color("3a2a1f"))

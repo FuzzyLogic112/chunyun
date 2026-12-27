@@ -33,13 +33,11 @@ const vec3 STATES[10] = {
 varying float part;
 varying float vy;
 varying vec4 cust;
-varying vec4 scol;
 
 void vertex() {
 	part = UV.x;
 	vy = UV.y;
 	cust = INSTANCE_CUSTOM;
-	scol = COLOR;
 	int code = int(INSTANCE_CUSTOM.g * 16.0);
 	int lug = code % 4;
 	int kind = code / 4;
