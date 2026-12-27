@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   GODOT_VERSION: '4.3.0'
@@ -37,16 +37,34 @@ jobs:
           godot --headless --path . --import
 
       - name: Run 1-year self-test
-        run: godot --headless --path . -- --selftest
+        run: |
+          set -o pipefail
+          godot --headless --path . -- --selftest 2>&1 | tee selftest.log
+          grep -q "SELFTEST next year=2" selftest.log
+          ! grep -q "SCRIPT ERROR" selftest.log
 
       - name: Run tutorial test
-        run: godot --headless --path . -- --tutorial-test
+        run: |
+          set -o pipefail
+          godot --headless --path . -- --tutorial-test 2>&1 | tee tutorial.log
+          grep -q "TUTORIAL finished=true tutorial_done=true hold_train=false clerk=1" tutorial.log
+          ! grep -q "SCRIPT ERROR" tutorial.log
+
+      - name: Test save recovery, input and year-end UI
+        run: |
+          set -eo pipefail
+          for orientation in portrait landscape; do
+            godot --headless --path . res://tests/play.tscn -- --regression-test "--$orientation" 2>&1 | tee play.log
+            grep -q "PLAYTEST PASS" play.log
+            if grep -q "SCRIPT ERROR" play.log; then exit 1; fi
+          done
 
       - name: Run 9-year 3-era integration test
         run: |
           set -o pipefail
-          godot --headless --path . -- --era-test --years=9 --seed=3 --profile=optimal | tee era_test.log
+          godot --headless --path . -- --era-test --years=9 --seed=3 --profile=optimal 2>&1 | tee era_test.log
           grep -q "ERATEST PASS" era_test.log
+          ! grep -q "SCRIPT ERROR" era_test.log
 
   windows:
     name: Build Windows x64 (.exe)
@@ -71,6 +89,10 @@ jobs:
       - name: Export Windows Desktop single-file executable
         run: |
           mkdir -p dist
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            sed -i 's|^config/name=.*|config/name="春运 Chunyun Preview"|' project.godot
+            grep -Fxq 'config/name="春运 Chunyun Preview"' project.godot
+          fi
           godot --headless --path . --export-release "Windows Desktop" "$PWD/dist/chunyun-windows.exe"
 
       - name: Verify Windows executable
@@ -94,6 +116,8 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      PACKAGE_ID: ${{ github.event_name == 'pull_request' && 'com.chunyun.game.preview' || 'com.chunyun.game' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -151,18 +175,25 @@ jobs:
 
       - name: Prepare Release Keystore & Export signed Android APK
         env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_USER: ${{ secrets.ANDROID_KEYSTORE_USER }}
-          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          KEYSTORE_B64: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+          KEYSTORE_USER: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_USER || '' }}
+          KEYSTORE_PASS: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_PASS || '' }}
         run: |
           KEYSTORE_PATH="$HOME/.android/chunyun-release.keystore"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            sed -i 's|^package/unique_name=.*|package/unique_name="com.chunyun.game.preview"|; s|^package/name=.*|package/name="春运试玩版"|' export_presets.cfg
+          fi
           if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_USER" ] && [ -n "$KEYSTORE_PASS" ]; then
             echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
             USER_VAL="$KEYSTORE_USER"
             PASS_VAL="$KEYSTORE_PASS"
             echo "Using repository release signing keystore."
           else
-            echo "::warning::ANDROID_KEYSTORE_* secrets not configured; generating temporary CI keystore."
+            if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+              echo "Signing the isolated preview APK with a temporary key."
+            else
+              echo "::warning::ANDROID_KEYSTORE_* secrets not configured; generating temporary CI keystore."
+            fi
             USER_VAL="chunyun"
             PASS_VAL="chunyun-ci-temp-pass"
             keytool -genkeypair -v \
@@ -186,7 +217,7 @@ jobs:
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose dist/chunyun-android.apk
           BADGING=$("$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging dist/chunyun-android.apk)
           echo "$BADGING" | grep -E "^(package:|application-label|native-code:)"
-          echo "$BADGING" | grep -q "name='com.chunyun.game'"
+          echo "$BADGING" | grep -Fq "package: name='$PACKAGE_ID'"
           echo "$BADGING" | grep -q "arm64-v8a"
 
       - name: Upload Android APK artifact
@@ -197,9 +228,11 @@ jobs:
           retention-days: 30
 
   release:
+    permissions:
+      contents: write
     name: Publish GitHub Release
     needs: [test, windows, android]
-    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && needs.test.result == 'success' }}
+    if: ${{ success() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

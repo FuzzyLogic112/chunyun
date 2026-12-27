@@ -45,6 +45,9 @@ var lbl_sent: CountLabel
 var lbl_sent_of: Label
 var lbl_flow: Label
 var btn_gear: Button
+var quick_tools: VBoxContainer
+var quick_speed: Button
+var shade: ColorRect
 var gear_menu: PanelContainer
 var btn_speed: Button
 var btn_rail: Button
@@ -55,7 +58,7 @@ var upg_panel: PanelContainer
 var upg_grid: GridContainer
 var upg_cards := {}        # id -> {card, icon, name, lvl, desc, tag, btn}
 var settle: Control
-var settle_holder: MarginContainer
+var settle_holder: Control
 var last_summary: Dictionary = {}
 var pending_grant := 0.0
 var reset_armed := 0.0
@@ -189,11 +192,22 @@ func _build_top() -> void:
 	lbl_flow.clip_text = true
 	lbl_flow.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	v.add_child(lbl_flow)
+	quick_tools = VBoxContainer.new()
+	quick_tools.add_theme_constant_override("separation", 6)
+	top_box.add_child(quick_tools)
 	btn_gear = _icon_button("gear", "")
-	btn_gear.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
-	btn_gear.tooltip_text = "设置"
+	btn_gear.custom_minimum_size = Vector2(54, 46)
+	(btn_gear.get_child(0) as Control).position = Vector2(16, 12)
+	btn_gear.tooltip_text = "暂停与设置（Esc）"
 	btn_gear.pressed.connect(_toggle_gear)
-	top_box.add_child(btn_gear)
+	quick_tools.add_child(btn_gear)
+	quick_speed = Button.new()
+	quick_speed.theme_type_variation = "GhostButton"
+	quick_speed.focus_mode = Control.FOCUS_NONE
+	quick_speed.custom_minimum_size = Vector2(54, 46)
+	quick_speed.tooltip_text = "切换时间倍速（1–4）"
+	quick_speed.pressed.connect(func(): speed_pressed.emit())
+	quick_tools.add_child(quick_speed)
 
 
 ## 横屏左栏下方：围巾颜色图例（帮新玩家读懂人群）
@@ -252,27 +266,48 @@ func _arrange_top(land: bool) -> void:
 	_top_landscape = land
 	top_box.vertical = land
 	stats_box.vertical = land
-	btn_gear.get_parent().remove_child(btn_gear)
+	quick_tools.get_parent().remove_child(quick_tools)
 	if land:
-		cal_box.add_child(btn_gear)
-		lbl_flow.clip_text = false
+		cal_box.add_child(quick_tools)
 	else:
-		top_box.add_child(btn_gear)
-		lbl_flow.clip_text = true
+		top_box.add_child(quick_tools)
 	cal_spacer.visible = land
 	lbl_flow.text = "-\n-" if land else "-"
 
 
 func _build_gear_menu() -> void:
+	shade = ColorRect.new()
+	shade.set_anchors_preset(Control.PRESET_FULL_RECT)
+	shade.color = Color(0.04, 0.08, 0.06, 0.63)
+	shade.mouse_filter = Control.MOUSE_FILTER_STOP
+	shade.z_index = 32
+	shade.visible = false
+	root.add_child(shade)
 	gear_menu = PanelContainer.new()
 	gear_menu.theme_type_variation = "MenuPanel"
 	gear_menu.visible = false
-	gear_menu.z_index = 20
+	gear_menu.z_index = 33
+	gear_menu.custom_minimum_size.x = 406
 	root.add_child(gear_menu)
+	gear_menu.visibility_changed.connect(func():
+		shade.visible = gear_menu.visible
+		if not gear_menu.visible:
+			reset_armed = 0.0
+			btn_reset.text = "重置存档")
 	var v := VBoxContainer.new()
 	v.add_theme_constant_override("separation", 6)
 	gear_menu.add_child(v)
-	v.add_child(_label("设置", "H2Label"))
+	var title := _label("车站已暂停", "H2Label")
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_color_override("font_color", T.GREEN_DARK)
+	v.add_child(title)
+	var resume := Button.new()
+	resume.theme_type_variation = "BigButton"
+	resume.focus_mode = Control.FOCUS_NONE
+	resume.text = "继续春运"
+	resume.custom_minimum_size.y = 56
+	resume.pressed.connect(_toggle_gear)
+	v.add_child(resume)
 	for pair in [["master", "总音量"], ["music", "背景音乐"], ["sfx", "音效"]]:
 		var row := HBoxContainer.new()
 		row.add_theme_constant_override("separation", 8)
@@ -286,6 +321,7 @@ func _build_gear_menu() -> void:
 		sl.step = 0.05
 		sl.focus_mode = Control.FOCUS_NONE
 		sl.custom_minimum_size = Vector2(150, 30)
+		sl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		sl.value = float(GS.settings.get(pair[0], 0.8))
 		var key: String = pair[0]
 		sl.value_changed.connect(func(x: float):
@@ -307,6 +343,7 @@ func _build_gear_menu() -> void:
 	ssl.step = 0.1
 	ssl.focus_mode = Control.FOCUS_NONE
 	ssl.custom_minimum_size = Vector2(150, 30)
+	ssl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	ssl.value = float(GS.settings.get("shake", 1.0))
 	ssl.tooltip_text = "0 = 关闭，1 = 标准，2 = 加倍"
 	ssl.value_changed.connect(func(x: float):
@@ -348,7 +385,6 @@ func _build_gear_menu() -> void:
 		start_tutorial())
 	v.add_child(b_tut)
 	v.add_child(HSeparator.new())
-	v.add_child(_label("开发调试", "CaptionLabel"))
 	btn_speed = Button.new()
 	btn_speed.theme_type_variation = "GhostButton"
 	btn_speed.focus_mode = Control.FOCUS_NONE
@@ -362,7 +398,9 @@ func _build_gear_menu() -> void:
 	btn_reset.custom_minimum_size = Vector2(170, 38)
 	btn_reset.pressed.connect(_on_reset)
 	v.add_child(btn_reset)
-	v.add_child(_label("键盘 1–4 切换倍速，R 开关护栏", "CaptionLabel"))
+	var tip := _label("返回键可继续游戏" if OS.has_feature("mobile") else "Esc 暂停 / 继续　1–4 倍速　R 护栏", "CaptionLabel")
+	tip.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	v.add_child(tip)
 
 
 func open_talents() -> void:
@@ -443,9 +481,19 @@ func _toggle_gear() -> void:
 	Sfx.play("click")
 	gear_menu.visible = not gear_menu.visible
 	if gear_menu.visible:
-		gear_menu.reset_size()
-		var gp := btn_gear.get_global_rect()
-		gear_menu.position = Vector2(gp.end.x - gear_menu.get_combined_minimum_size().x, gp.end.y + 8)
+		# 教程在主界面之后创建，输入顺序也要让暂停层排在它前面。
+		shade.move_to_front()
+		gear_menu.move_to_front()
+		_layout_menu()
+	else:
+		GS.save_game()
+
+
+func _layout_menu() -> void:
+	gear_menu.reset_size()
+	var k := minf(1.0, (vp_size.y - 24.0) / gear_menu.size.y)
+	gear_menu.scale = Vector2(k, k)
+	gear_menu.position = ((vp_size - gear_menu.size * k) * 0.5).round()
 
 
 # ---------- 广播 ----------
@@ -576,7 +624,7 @@ func _make_upgrade_card(u: Dictionary) -> void:
 	right.add_child(tag)
 	var btn := Button.new()
 	btn.focus_mode = Control.FOCUS_NONE
-	btn.custom_minimum_size = Vector2(80, 38)
+	btn.custom_minimum_size = Vector2(80, 46)
 	btn.mouse_filter = Control.MOUSE_FILTER_PASS
 	btn.pressed.connect(func(): _on_buy(id))
 	right.add_child(btn)
@@ -597,6 +645,7 @@ func _set_upg_title() -> void:
 		upg_title.add_theme_font_size_override("font_size", 21)
 		for id in upg_cards:
 			(upg_cards[id]["name"] as Label).add_theme_font_size_override("font_size", 16)
+			(upg_cards[id]["new"] as Control).visible = e > 1 and int(upg_cards[id]["era"]) == e
 
 
 ## 进新时代：本时代的升级排到最前面、标“新”；没解锁的时代的升级藏起来
@@ -631,7 +680,7 @@ func play_era_ceremony(era: int, year: int, tex: Texture2D) -> void:
 func _refresh_upgrades() -> void:
 	var hot := 0
 	for u in GS.UPGRADES:
-		if GS.can_buy(u["id"]):
+		if int(u.get("era", 1)) <= GS.era() and GS.can_buy(u["id"]):
 			hot += 1
 	if lbl_hot:
 		if landscape:
@@ -640,6 +689,8 @@ func _refresh_upgrades() -> void:
 		else:
 			lbl_hot.text = ("%d 项可升级" % hot) if hot > 0 else ""
 	for u in GS.UPGRADES:
+		if int(u.get("era", 1)) > GS.era():
+			continue
 		var id: String = u["id"]
 		var c: Dictionary = upg_cards[id]
 		var b: Button = c["btn"]
@@ -757,6 +808,8 @@ func layout(vp: Vector2) -> Rect2:
 
 ## 教程/天赋面板等浮层跟着布局走（子类化前先留空）
 func _relayout_overlays() -> void:
+	if gear_menu.visible:
+		_layout_menu()
 	if tutorial and is_instance_valid(tutorial):
 		tutorial.station_area = station_area
 		tutorial.place()
@@ -773,7 +826,7 @@ func _process(delta: float) -> void:
 	lbl_money.set_value(GS.money)
 	lbl_rep.set_value(roundf(GS.reputation))
 	lbl_sent.set_value(GS.year_sent)
-	lbl_sent_of.text = "/" + Fmt.num(GS.year_demand())
+	lbl_sent_of.text = "/" + Fmt.num(GS.year_demand() - GS.year_cancelled)
 	var waiting_out := sim.count_by_state[StationSim.S_WAIT_OUT]
 	var sep := "\n" if landscape else " · "
 	var extra := ""
@@ -782,7 +835,9 @@ func _process(delta: float) -> void:
 	if GS.era() >= 3 and sim.rush_active:
 		extra += " · 系统繁忙"
 	lbl_flow.text = ("站内 %d 人 · 站外排队 %s" + sep + "门外候车 %d · 站台 %d%s") % [sim.active_count, Fmt.num(sim.backlog), waiting_out, sim.count_by_state[StationSim.S_PLATFORM] + sim.count_by_state[StationSim.S_DOOR_Q], extra]
-	btn_speed.text = "调试倍速 ×%s" % str(Balance.DEBUG_SPEEDS[GS.debug_speed_index])
+	var speed := "×%d" % int(Balance.DEBUG_SPEEDS[GS.debug_speed_index])
+	quick_speed.text = speed
+	btn_speed.text = "时间倍速  " + speed
 	if reset_armed > 0.0:
 		reset_armed -= delta
 		if reset_armed <= 0.0:
@@ -834,12 +889,9 @@ func _build_settlement() -> void:
 	var bg := SettleBackdrop.new()
 	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
 	settle.add_child(bg)
-	settle_holder = MarginContainer.new()
+	settle_holder = Control.new()
 	settle_holder.set_anchors_preset(Control.PRESET_FULL_RECT)
 	settle_holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	for side in ["left", "right", "top", "bottom"]:
-		settle_holder.add_theme_constant_override("margin_" + side, 20)
-	settle_holder.add_theme_constant_override("margin_bottom", 70)
 	settle.add_child(settle_holder)
 
 
@@ -856,7 +908,7 @@ func _stat_row(grid: GridContainer, caption: String, value: String, color := T.I
 	grid.add_child(v)
 
 
-func show_settlement(s: Dictionary) -> void:
+func show_settlement(s: Dictionary, celebrate := true) -> void:
 	last_summary = s
 	pending_grant = float(s["grant"])
 	gear_menu.visible = false
@@ -864,7 +916,8 @@ func show_settlement(s: Dictionary) -> void:
 	settle.visible = true
 	settle.modulate.a = 0.0
 	create_tween().tween_property(settle, "modulate:a", 1.0, 0.5)
-	Sfx.celebrate()
+	if celebrate:
+		Sfx.celebrate()
 
 
 func _relayout_settlement() -> void:
@@ -877,10 +930,7 @@ func _relayout_settlement() -> void:
 	var box: BoxContainer = HBoxContainer.new() if landscape else VBoxContainer.new()
 	box.add_theme_constant_override("separation", 22 if landscape else 12)
 	box.alignment = BoxContainer.ALIGNMENT_CENTER
-	var center := CenterContainer.new()
-	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	settle_holder.add_child(center)
-	center.add_child(box)
+	settle_holder.add_child(box)
 	var col_w := 460.0 if landscape else 600.0
 	var left := VBoxContainer.new()
 	left.custom_minimum_size = Vector2(col_w, 0)
@@ -902,7 +952,8 @@ func _relayout_settlement() -> void:
 	grid.add_theme_constant_override("v_separation", 2)
 	panel.add_child(grid)
 	_stat_row(grid, "送回家", "%s 人" % Fmt.num(float(s["sent"])), T.GREEN, true)
-	_stat_row(grid, "今年要回家的人", Fmt.num(float(s["demand"])))
+	var cancelled := int(s.get("cancelled", 0))
+	_stat_row(grid, "今年要回家的人" if cancelled == 0 else "出行人数（已扣退票 %d）" % cancelled, Fmt.num(float(s["demand"]) - cancelled))
 	_stat_row(grid, "滞留车站", "%s 人" % Fmt.num(float(s["stranded"])), T.RED if int(s["stranded"]) > 0 else T.INK)
 	_stat_row(grid, "口碑", "%d / 100" % int(s["reputation"]))
 	_stat_row(grid, "明年拨款", "+¥ %s" % Fmt.num(pending_grant), T.GOLD_DARK)
@@ -987,10 +1038,18 @@ func _relayout_settlement() -> void:
 	bt.pressed.connect(func(): open_talents())
 	brow.add_child(bt)
 	brow.add_child(b)
-	if landscape:
-		left.add_child(brow)
-	else:
-		right.add_child(brow)
+	right.add_child(brow)
+	# 故事换行和新时代统计项都会改变高度，底部的下一年按钮始终留在屏内。
+	box.minimum_size_changed.connect(_fit_summary.bind(box))
+	_fit_summary(box)
+
+
+func _fit_summary(box: BoxContainer) -> void:
+	box.reset_size()
+	var available := vp_size - Vector2(40, 40)
+	var k := minf(1.0, minf(available.x / box.size.x, available.y / box.size.y))
+	box.scale = Vector2(k, k)
+	box.position = ((vp_size - box.size * k) * 0.5).round()
 
 
 func hide_settlement() -> void:

@@ -73,7 +73,10 @@ var tgt := PackedVector2Array()
 var spd := PackedFloat32Array()
 var st := PackedByteArray()
 var free_ids: Array[int] = []
+# 2D 变换占 8 个浮点数，另 4 个传给着色器。颜色由着色器根据围巾编号计算。
+const STRIDE := 12
 var buffer := PackedFloat32Array()
+var render_limit := 0
 var look := PackedByteArray()   # 外观：低 4 位外套颜色，4–5 位行李种类，6–7 位旅客种类（K_*）
 var flags := PackedByteArray()  # F_* 标记
 var mm_inst: MultiMeshInstance2D
@@ -182,7 +185,7 @@ func _ready() -> void:
 	tgt.resize(N)
 	spd.resize(N)
 	st.resize(N)
-	buffer.resize(N * 16)
+	buffer.resize(N * STRIDE)
 	look.resize(N)
 	flags.resize(N)
 	via.resize(N)
@@ -192,6 +195,11 @@ func _ready() -> void:
 	for i in N:
 		st[i] = S_FREE
 		pos[i] = Vector2(-9999, -9999)
+		var o := i * STRIDE
+		buffer[o] = 1.0 if (i & 1) == 0 else -1.0
+		buffer[o + 5] = 1.0
+		buffer[o + 3] = pos[i].x
+		buffer[o + 7] = pos[i].y
 		spd[i] = randf_range(0.8, 1.2)
 	for i in range(N - 1, -1, -1):
 		free_ids.append(i)
@@ -199,7 +207,10 @@ func _ready() -> void:
 	_sync_structures()
 	recompute_railing_bonus()
 	# 年中读档：场内的人没有存下来，让他们重新从广场进站
-	GS.year_spawned = GS.year_sent
+	GS.year_spawned = GS.year_sent + GS.year_cancelled
+	# 已过放票时刻的当天不重复触发抢票高峰。
+	if fmod(GS.year_time, Balance.SECONDS_PER_DAY) >= _rush_start_t():
+		_rush_day = day_index()
 	next_scalper = randf_range(Balance.SCALPER_INTERVAL.x, Balance.SCALPER_INTERVAL.y) * 0.5
 	next_child = randf_range(Balance.CHILD_INTERVAL.x, Balance.CHILD_INTERVAL.y) * 0.6
 	next_luggage = randf_range(Balance.LUGGAGE_INTERVAL.x, Balance.LUGGAGE_INTERVAL.y) * 0.5
@@ -252,10 +263,10 @@ func _init_multimesh() -> void:
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_2D
-	mm.use_colors = true
 	mm.use_custom_data = true
 	mm.mesh = mesh
 	mm.instance_count = N
+	mm.visible_instance_count = 0
 	mm_inst = MultiMeshInstance2D.new()
 	mm_inst.multimesh = mm
 	var mat := ShaderMaterial.new()
@@ -585,8 +596,9 @@ func _process(delta: float) -> void:
 	var d := day_index()
 	if d != _last_day:
 		_last_day = d
-		calls_left = GS.call_charges()
-		_last_charges = calls_left
+		_last_charges = GS.call_charges()
+		var spent := GS.stat_get("calls_today") if GS.stat_get("last_call_day") == d else 0
+		calls_left = maxi(0, _last_charges - spent)
 	_spawn()
 	_update_windows(dt)
 	_update_hall()
@@ -634,6 +646,10 @@ func _alloc(state: int, p: Vector2) -> int:
 			lug = 0
 	spd[id] = randf_range(0.8, 1.2) * (Balance.ELDER_SPEED if kind == K_ELDER else 1.0)
 	look[id] = (randi() % UITheme.COATS.size()) | (lug << 4) | (kind << 6)
+	# 服装和行李在同一名旅客身上不变化，只在分配槽位时写入一次。
+	buffer[id * STRIDE + 8] = float(look[id] & 15) / 16.0
+	buffer[id * STRIDE + 9] = (float(lug + 4 * kind) + 0.5) / 16.0
+	render_limit = maxi(render_limit, id + 1)
 	if GS.era() >= 3 and randf() < 0.5:
 		flags[id] |= F_SOUTH
 	active_count += 1
@@ -644,6 +660,8 @@ func _release(id: int) -> void:
 	st[id] = S_FREE
 	via[id] = Vector2.INF
 	pos[id] = Vector2(-9999, -9999)
+	buffer[id * STRIDE + 3] = pos[id].x
+	buffer[id * STRIDE + 7] = pos[id].y
 	flags[id] = 0
 	free_ids.append(id)
 	active_count -= 1
@@ -901,7 +919,7 @@ func next_train_in() -> float:
 ## 时代二：手动加开一趟临客（站台空着、离下一趟正点车还早、没下暴雪的时候）
 ## 站台空着、没下暴雪就能叫：临客马上进站停 12 秒，这期间正点车时刻表等着它
 func can_call_train() -> bool:
-	return GS.era() >= 2 and calls_left > 0 and not train_present and not snow_active \
+	return GS.era() >= 2 and calls_left > 0 and called_left <= 0.0 and not train_present and not snow_active \
 		and sched_next_in() >= Balance.CALL_MIN_GAP and GS.year_time < year_length() - 20.0
 
 
@@ -910,6 +928,8 @@ func call_train() -> bool:
 		return false
 	calls_left -= 1
 	called_left = Balance.CALL_TRAIN_DWELL
+	GS.year_stats["last_call_day"] = day_index()
+	GS.year_stats["calls_today"] = GS.call_charges() - calls_left
 	GS.stat_add("called")
 	return true
 
@@ -1601,33 +1621,27 @@ func _separate() -> void:
 
 
 func _render() -> void:
+	# 保留稳定的实例 ID（动画相位），跳过未使用的槽位并裁掉空尾段。
+	while render_limit > 0 and st[render_limit - 1] == S_FREE:
+		render_limit -= 1
+	if mm_inst.multimesh.visible_instance_count != render_limit:
+		mm_inst.multimesh.visible_instance_count = render_limit
+	if render_limit == 0:
+		return
 	var dir_scarf := GS.era() >= 3
-	for i in N:
-		var o := i * 16
+	for i in render_limit:
 		var s := st[i]
+		if s == S_FREE:
+			continue
+		var o := i * STRIDE
 		var p := pos[i]
-		var fx := 1.0 if (i & 1) == 0 else -1.0
-		buffer[o] = fx
-		buffer[o + 1] = 0.0
-		buffer[o + 2] = 0.0
 		buffer[o + 3] = p.x
-		buffer[o + 4] = 0.0
-		buffer[o + 5] = 1.0
-		buffer[o + 6] = 0.0
 		buffer[o + 7] = p.y
-		var c := STATE_COLORS[s]
-		buffer[o + 8] = c.r
-		buffer[o + 9] = c.g
-		buffer[o + 10] = c.b
-		buffer[o + 11] = c.a
-		var lk := look[i]
-		buffer[o + 12] = float(lk & 15) / 16.0
-		buffer[o + 13] = (float(((lk >> 4) & 3) + 4 * (lk >> 6)) + 0.5) / 16.0   # 行李 + 4×种类
-		buffer[o + 14] = 1.0 if p.distance_squared_to(tgt[i]) > 2.0 else 0.0
+		buffer[o + 10] = 1.0 if p.distance_squared_to(tgt[i]) > 2.0 else 0.0
 		var si := s
 		if dir_scarf and (s == S_PLATFORM or s == S_DOOR_Q):
 			si = 8 + (1 if (flags[i] & F_SOUTH) else 0)   # 时代三：站台上围巾显示方向
-		buffer[o + 15] = (float(si) + 0.5) / 16.0
+		buffer[o + 11] = (float(si) + 0.5) / 16.0
 	mm_inst.multimesh.buffer = buffer
 
 
@@ -1638,6 +1652,7 @@ func stranded_now() -> int:
 
 func _end_year() -> void:
 	running = false
+	release()
 	if train_present:
 		_train_depart()
 	scalpers.clear()
@@ -1651,9 +1666,19 @@ func _end_year() -> void:
 
 
 func reset_for_new_year() -> void:
+	release()
+	hold_train = false
+	backlog = 0
+	count_by_state.fill(0)
+	babies_waiting = 0
+	big_in_hall = 0
 	for i in N:
 		if st[i] != S_FREE:
 			_release(i)
+	# 下一年从低编号开始复用，避免少量旅客也要绘制全部实例。
+	free_ids.sort()
+	free_ids.reverse()
+	_render()
 	for q in window_q:
 		q.clear()
 	for q in gate_q:
@@ -1663,6 +1688,8 @@ func reset_for_new_year() -> void:
 	window_acc.resize(window_q.size())
 	gate_q.resize(mini(gate_q.size(), GS.gate_count()))
 	gate_acc.resize(gate_q.size())
+	window_acc.fill(0.0)
+	gate_acc.fill(0.0)
 	door_q.clear()
 	door_acc.clear()
 	hall_list.clear()

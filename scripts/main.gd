@@ -2,9 +2,7 @@ extends Node2D
 ## 入口：搭建世界（车站 + 人群）、相机适配竖屏/横屏、输入、护栏拖拽、年终结算。
 
 ## 镜头要装下的世界范围：车站 720×960，往上露一截天空（站名牌），往下露出入口横幅。
-## 横屏高度吃紧，天空裁得更少，让车站更大。
 const WORLD_RECT := Rect2(0, -70, 720, 1070)
-const WORLD_RECT_LAND := Rect2(0, -24, 720, 1024)
 
 var sim: StationSim
 var view: Node2D
@@ -72,6 +70,9 @@ func _ready() -> void:
 		add_shake(0.35))
 	hud.ceremony.finished.connect(_on_ceremony_done)
 	hud.reset_pressed.connect(_reset)
+	hud.gear_menu.visibility_changed.connect(_sync_pause)
+	hud.talents.visibility_changed.connect(_sync_pause)
+	GS.save_failed.connect(_on_save_failed)
 	sim.toast.connect(hud.show_toast)
 	sim.fx.connect(_on_fx)
 	sim.year_ended.connect(_on_year_ended)
@@ -82,7 +83,12 @@ func _ready() -> void:
 	hud.shake_preview.connect(func(_x: float): add_shake(0.6))
 	get_viewport().size_changed.connect(_layout)
 	_layout()
-	hud.show_toast("第 %d 年春运开始！点窗口卖票、按住闸机检票、点车门上车" % GS.year)
+	if GS.recovered_save:
+		hud.show_toast("主存档无法读取，已从上次备份恢复")
+	elif GS.year_time > 0.0:
+		hud.show_toast("欢迎回来，站长！第 %d 年 · %s %s" % [GS.year, Balance.DAY_NAMES[sim.day_index()], sim.clock_text()])
+	else:
+		hud.show_toast("第 %d 年春运开始！点窗口卖票、按住闸机检票、点车门上车" % GS.year)
 	hud.world_to_screen = func(wp: Vector2) -> Vector2: return get_canvas_transform() * wp
 
 	if "--selftest" in OS.get_cmdline_user_args():
@@ -109,6 +115,9 @@ func _ready() -> void:
 	elif "--era-test" in OS.get_cmdline_user_args():
 		selftest = true
 		_run_era_test.call_deferred()
+	elif not GS.pending_settlement().is_empty():
+		sim.running = false
+		hud.show_settlement(GS.pending_settlement(), false)
 	elif GS.era() > GS.era_seen:
 		# 老存档（v0.3 及以前）已经在时代二 / 三的年份：补放一次过场
 		_play_ceremony.call_deferred(null)
@@ -125,7 +134,7 @@ func _layout() -> void:
 		return  # 会再次触发 size_changed
 	var vp := get_viewport_rect().size
 	var area := hud.layout(vp)   # HUD 摆好后，返回留给车站画面的矩形（屏幕坐标）
-	var wr := WORLD_RECT_LAND if vp.x > vp.y else WORLD_RECT
+	var wr := WORLD_RECT
 	var z := minf(area.size.x / wr.size.x, area.size.y / wr.size.y)
 	z = maxf(z, 0.05)
 	cam.zoom = Vector2(z, z)
@@ -168,8 +177,42 @@ func _to_world(screen_pos: Vector2) -> Vector2:
 	return get_canvas_transform().affine_inverse() * screen_pos
 
 
+func _cancel_gesture() -> void:
+	sim.release()
+	dragging = false
+	overlay.drag_from = Vector2.INF
+	overlay.drag_to = Vector2.INF
+
+
+func _sync_pause() -> void:
+	var paused := hud.gear_menu.visible or hud.talents.visible
+	sim.set_process(not paused)
+	if paused:
+		_cancel_gesture()
+		Engine.time_scale = 1.0
+		_hitstop_until = 0.0
+
+
+func _back() -> void:
+	if hud.talents.visible:
+		hud.talents.visible = false
+	elif sim.running:
+		hud._toggle_gear()
+
+
+func _input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+		_back()
+		get_viewport().set_input_as_handled()
+	# 即使松手时指针在 HUD 上，仍须结束按住检票和护栏预览。
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and not event.pressed:
+		if dragging and not event.canceled and hud.station_area.has_point(event.position):
+			_place_railing(drag_start, _to_world(event.position))
+		_cancel_gesture()
+
+
 func _unhandled_input(event: InputEvent) -> void:
-	if not sim.running:
+	if not sim.running or not sim.is_processing():
 		return
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
 		var wp := _to_world(event.position)
@@ -182,13 +225,6 @@ func _unhandled_input(event: InputEvent) -> void:
 					overlay.drag_to = wp
 				return
 			sim.press(wp)
-		else:
-			sim.release()
-			if dragging:
-				dragging = false
-				_place_railing(drag_start, wp)
-				overlay.drag_from = Vector2.INF
-				overlay.drag_to = Vector2.INF
 	elif event is InputEventMouseMotion and dragging:
 		overlay.drag_to = _to_world(event.position)
 	elif event is InputEventKey and event.pressed and not event.echo:
@@ -380,6 +416,7 @@ func _place_railing(a: Vector2, b: Vector2) -> void:
 
 
 func _toggle_railing() -> void:
+	_cancel_gesture()
 	railing_mode = not railing_mode
 	view.railing_mode = railing_mode
 	hud.set_railing_mode(railing_mode)
@@ -404,9 +441,10 @@ func _cycle_speed() -> void:
 
 
 func _on_year_ended(stranded: int) -> void:
+	_cancel_gesture()
 	var cards := Stories.pick(3, GS.year_children_found, sim.scalpers_caught, GS.era())
 	var summary := GS.settle_year(stranded, cards)
-	# 这里不存档：结算页退出游戏的话，下次打开会重新结算本年（不会重复记账）
+	GS.save_game()
 	hud.show_settlement(summary)
 	if selftest:
 		print("SELFTEST settlement: ", JSON.stringify(summary))
@@ -479,18 +517,35 @@ func _on_ceremony_done() -> void:
 
 
 func _reset() -> void:
+	_cancel_gesture()
+	railing_mode = false
+	view.railing_mode = false
+	hud.set_railing_mode(false)
 	GS.reset_all()
 	sim.reset_for_new_year()
 	GS.year_spawned = 0
 	sim.recompute_railing_bonus()
 	hud.hide_settlement()
+	hud.on_era_changed()
+	hud.upg_scroll.scroll_vertical = 0
 	hud.show_toast("存档已重置，从第 1 年重新开始")
 
 
+func _on_save_failed() -> void:
+	hud.show_toast("存档失败，请检查剩余空间和写入权限")
+
+
 func _notification(what: int) -> void:
+	if not is_node_ready() or sim == null or hud == null:
+		return
+	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
+		_back()
 	if what == NOTIFICATION_APPLICATION_PAUSED or what == NOTIFICATION_APPLICATION_FOCUS_OUT:
 		Engine.time_scale = 1.0
 		_hitstop_until = 0.0
+		_cancel_gesture()
+		if not selftest and sim.running and not hud.gear_menu.visible and not hud.talents.visible:
+			hud._toggle_gear()
 	if what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_APPLICATION_PAUSED:
 		GS.save_game()
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
@@ -561,11 +616,12 @@ func _run_screenshot(path: String) -> void:
 		sim.next_scalper = 0.0
 	await get_tree().create_timer(1.0).timeout
 	if "--shot-settle" in OS.get_cmdline_user_args():
-		# 结算页截图：用平衡测试里“普通玩家”第 2 年的典型数据（4,350 人送回 94.5%）
+		# 结算页截图按所选年份计算人数，保留 240 人滞留的示例。
 		sim.running = false
-		GS.year_sent = 4110
+		GS.year_cancelled = 0
+		GS.year_sent = GS.year_demand() - 240
 		GS.reputation = 96.0
-		GS.year_stats = {"tickets": 4296, "trains": 49, "peak": 812, "scalpers": 5, "children": 3, "luggage": 4, "snow": 1}
+		GS.year_stats = {"tickets": GS.year_sent + 186, "trains": 49, "peak": 812, "scalpers": 5, "children": 3, "luggage": 4, "snow": 1}
 		var summary := GS.settle_year(240, Stories.pick(3, 3, 5, GS.era()))
 		hud.show_settlement(summary)
 		await get_tree().create_timer(1.5).timeout
@@ -784,7 +840,7 @@ func _run_selftest() -> void:
 	print("SELFTEST frames=%d avg_ms=%.2f worst_ms=%.2f" % [frames, total_ms / frames, worst / 1000.0])
 	_place_railing(Vector2(100, 700), Vector2(200, 700))
 	GS.save_game()
-	print("SELFTEST save exists=", FileAccess.file_exists(GS.SAVE_PATH))
+	print("SELFTEST save exists=", FileAccess.file_exists(GS.save_path))
 	if not sim.running:
 		_next_year(100.0)
 		print("SELFTEST next year=", GS.year, " demand=", GS.year_demand())
